@@ -1,4 +1,4 @@
-const CACHE = 'habits-mobile-v3';
+const CACHE = 'habits-mobile-v4';
 // Relative paths, so this works wherever the app is hosted (e.g. /habits-mobile/).
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
@@ -23,8 +23,9 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // Sync data must always come from the network, never from the cache.
-  if (url.hostname === 'api.jsonbin.io') return;
+  // Only fonts and the chart library are cached from other sites. Everything else (JSONBin sync,
+  // Airtable, ...) always goes straight to the network.
+  const STATIC_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com', 'cdnjs.cloudflare.com'];
 
   // App files: network first so updates show up; the cached copy is the offline fallback.
   if (url.origin === self.location.origin) {
@@ -36,6 +37,8 @@ self.addEventListener('fetch', e => {
     );
     return;
   }
+
+  if (!STATIC_HOSTS.includes(url.hostname)) return;
 
   // Fonts and the chart library are versioned URLs: cache first.
   e.respondWith(

@@ -162,6 +162,13 @@ body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:50;opa
 .modal-input{width:100%;border:1.5px solid var(--line-strong);border-radius:12px;padding:12px 14px;font-size:16px;font-family:'DM Sans',sans-serif;color:var(--text);background:rgba(255,255,255,.03);outline:none;margin-bottom:14px}
 .modal-input:focus{border-color:var(--text)}
 .modal-input::placeholder{color:var(--faint)}
+.modal{max-height:92dvh;overflow-y:auto}
+.modal-section{border-top:1px solid var(--line);margin-top:22px;padding-top:18px}
+.modal-h{font-family:'Cinzel',serif;font-weight:700;font-size:15px;letter-spacing:.06em;color:var(--text);margin-bottom:4px}
+.at-status{display:flex;align-items:center;justify-content:center;gap:6px;font-size:12px;color:var(--muted);margin-top:10px;text-align:center}
+.at-status .ss-dot{display:inline-block}
+.at-off{background:none;border:none;color:var(--soft);font-family:'DM Sans',sans-serif;font-size:12px;font-weight:600;text-decoration:underline;cursor:pointer;display:block;margin:8px auto 0}
+.bulk-at{display:flex;align-items:center;justify-content:center;gap:6px;font-size:11px;color:var(--faint);margin:4px 0 8px}
 .modal-save{width:100%;padding:15px;background:var(--text);border:none;border-radius:14px;font-family:'DM Sans',sans-serif;font-size:15px;font-weight:700;color:var(--bg);cursor:pointer;margin-top:4px}
 
 .toast{position:fixed;bottom:calc(env(safe-area-inset-bottom,0px) + 80px);left:50%;transform:translateX(-50%) translateY(20px);background:var(--text);color:var(--bg);font-size:13px;font-weight:600;padding:10px 22px;border-radius:100px;opacity:0;pointer-events:none;transition:opacity .2s,transform .3s cubic-bezier(.22,1,.36,1);white-space:nowrap;z-index:99}
@@ -254,6 +261,8 @@ body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:50;opa
         <button class="save-btn" onclick="saveBulkEntry()">Save entry</button>
       </div>
 
+      <div class="bulk-at" id="bulk-at" style="display:none"><span class="ss-dot" id="bulk-at-dot"></span><span id="bulk-at-text"></span></div>
+
       <div class="card">
         <div class="card-head"><div class="card-title" id="bulk-entries-title">Recent</div></div>
         <div id="bulk-entries"></div>
@@ -280,6 +289,18 @@ body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:50;opa
     <label class="modal-label">Access Key</label>
     <input class="modal-input" id="cfg-key" type="password" autocomplete="off" placeholder="$2a$10$...">
     <button class="modal-save" onclick="saveConfig()">Save & Connect</button>
+
+    <div class="modal-section">
+      <div class="modal-h">Airtable — for Claude</div>
+      <div class="modal-sub">Copies your Bulk numbers into an Airtable table that Claude can read with its Airtable connector.</div>
+      <label class="modal-label">Base link or ID</label>
+      <input class="modal-input" id="at-base" placeholder="https://airtable.com/app…">
+      <label class="modal-label">Access token</label>
+      <input class="modal-input" id="at-token" type="password" autocomplete="off" placeholder="pat…">
+      <button class="modal-save" onclick="saveAirtable()">Connect Airtable</button>
+      <div class="at-status"><span class="ss-dot" id="at-dot"></span><span id="at-text">Not connected</span></div>
+      <button class="at-off" id="at-off" onclick="disconnectAirtable()" style="display:none">Disconnect Airtable</button>
+    </div>
   </div>
 </div>
 
@@ -705,6 +726,123 @@ function saveBulkEntry(){
   });
 })();
 
+/* ── Airtable copy (phone only) ──
+   After every successful sync, copies Bulk entries into an Airtable table ("Bulk") so a Claude chat
+   with the Airtable connector can read them. One row per day, matched on Date: new days are added,
+   changed days updated, deleted days removed. Each row also carries that day's goal values.
+   The token should be limited to this one base. */
+var AT_TABLE='Bulk';
+var AT_FIELDS=[
+  {name:'Date',type:'singleLineText',description:'Day of the entry, YYYY-MM-DD'},
+  {name:'Weight (lb)',type:'number',options:{precision:1}},
+  {name:'Muscle',type:'number',options:{precision:1},description:'Muscle mass; unit in "Muscle unit"'},
+  {name:'Muscle unit',type:'singleLineText'},
+  {name:'Body fat (%)',type:'number',options:{precision:1}},
+  {name:'Goal weight (lb)',type:'number',options:{precision:2},description:'Where the plan says weight should be that day'},
+  {name:'Goal muscle (lb)',type:'number',options:{precision:2},description:'Where the plan says muscle should be that day'},
+  {name:'Goal body fat (%)',type:'number',options:{precision:2},description:'Where the plan says body fat should be that day'},
+  {name:'Plan day',type:'number',options:{precision:0},description:'1 = first day of the plan'}
+];
+function atConfig(){return {base:localStorage.getItem('airtable_base')||'',token:localStorage.getItem('airtable_token')||''};}
+function atSleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+function atFetch(path,opts){
+  opts=opts||{};
+  opts.headers={'Authorization':'Bearer '+atConfig().token,'Content-Type':'application/json'};
+  return fetch('https://api.airtable.com/v0/'+path,opts).then(function(r){
+    if(r.ok)return r.json().catch(function(){return {};});
+    return r.json().catch(function(){return {};}).then(function(j){
+      var e=new Error((j.error&&(j.error.message||j.error.type))||('HTTP '+r.status));e.status=r.status;throw e;
+    });
+  });
+}
+function atTablePath(){return atConfig().base+'/'+encodeURIComponent(AT_TABLE);}
+function setAtStatus(state,msg){
+  var cls='ss-dot'+(state==='syncing'?' syncing':state==='error'?' error':'');
+  document.getElementById('at-dot').className=cls;document.getElementById('at-text').textContent=msg;
+  document.getElementById('bulk-at-dot').className=cls;document.getElementById('bulk-at-text').textContent='Airtable: '+msg;
+  var on=!!atConfig().token;
+  document.getElementById('bulk-at').style.display=on?'':'none';
+  document.getElementById('at-off').style.display=on?'':'none';
+}
+function atErrorText(e){
+  if(e.status===401)return 'Token rejected: check it in Airtable';
+  if(e.status===403)return 'Token can\'t use this base: check its scopes and base access';
+  if(e.status===404)return 'Base not found: check the link';
+  return e.status?'Error: '+e.message:'Couldn\'t reach Airtable: offline?';
+}
+// Creates the Bulk table (or any missing columns) the first time.
+async function atEnsureTable(){
+  var base=atConfig().base,meta=await atFetch('meta/bases/'+base+'/tables'),t=null;
+  (meta.tables||[]).forEach(function(x){if(x.name===AT_TABLE)t=x;});
+  if(!t){
+    await atFetch('meta/bases/'+base+'/tables',{method:'POST',body:JSON.stringify({name:AT_TABLE,fields:AT_FIELDS,
+      description:'Daily body metrics from the Habits app (bulk plan started '+BULK_START+'). One row per day. Goal columns: where the plan says each metric should be that day (weight '+rateText(BULK_GOALS.w.rate,'lb')+', muscle '+rateText(BULK_GOALS.m.rate,'lb')+', body fat '+rateText(BULK_GOALS.bf.rate,'%')+', starting from the first entry).'})});
+    return;
+  }
+  var have={};t.fields.forEach(function(f){have[f.name]=1;});
+  for(var i=1;i<AT_FIELDS.length;i++)if(!have[AT_FIELDS[i].name]){await atFetch('meta/bases/'+base+'/tables/'+t.id+'/fields',{method:'POST',body:JSON.stringify(AT_FIELDS[i])});await atSleep(250);}
+}
+function atRow(day,e,list){
+  var f={'Date':day,'Weight (lb)':e.w,'Muscle':e.m,'Muscle unit':e.m!=null?e.mu:null,'Body fat (%)':e.bf,
+    'Plan day':day>=BULK_START?bulkDaysBetween(BULK_START,day)+1:null};
+  [['w','Goal weight (lb)'],['m','Goal muscle (lb)'],['bf','Goal body fat (%)']].forEach(function(g){f[g[1]]=goalAt(g[0],day,goalAnchor(g[0],list));});
+  return f;
+}
+var atBusy=false,atAgain=false;
+async function atMirror(){
+  var c=atConfig();if(!c.base||!c.token)return;
+  if(atBusy){atAgain=true;return;}
+  atBusy=true;setAtStatus('syncing','Updating...');
+  try{
+    if(localStorage.getItem('airtable_ready')!==c.base){await atEnsureTable();localStorage.setItem('airtable_ready',c.base);}
+    var sent=JSON.parse(localStorage.getItem('airtable_sent')||'{}'),list=bulkList(),up=[],del=[];
+    Object.keys(STATE.metrics).forEach(function(day){
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(day))return;
+      var e=STATE.metrics[day];
+      if(e.del){if(sent[day])del.push(day);return;}
+      var f=atRow(day,e,list),sig=JSON.stringify(f);
+      if(sent[day]!==sig)up.push({day:day,fields:f,sig:sig});
+    });
+    Object.keys(sent).forEach(function(d){if(!STATE.metrics[d]&&del.indexOf(d)<0)del.push(d);});
+    for(var i=0;i<up.length;i+=10){
+      var chunk=up.slice(i,i+10);
+      await atFetch(atTablePath(),{method:'PATCH',body:JSON.stringify({performUpsert:{fieldsToMergeOn:['Date']},typecast:true,records:chunk.map(function(x){return {fields:x.fields};})})});
+      chunk.forEach(function(x){sent[x.day]=x.sig;});localStorage.setItem('airtable_sent',JSON.stringify(sent));
+      await atSleep(250);
+    }
+    for(var j=0;j<del.length;j+=10){
+      var days=del.slice(j,j+10),formula='OR('+days.map(function(d){return "{Date}='"+d+"'";}).join(',')+')';
+      var found=await atFetch(atTablePath()+'?fields%5B%5D=Date&filterByFormula='+encodeURIComponent(formula));
+      var ids=(found.records||[]).map(function(r){return r.id;});
+      if(ids.length)await atFetch(atTablePath()+'?'+ids.map(function(id){return 'records%5B%5D='+encodeURIComponent(id);}).join('&'),{method:'DELETE'});
+      days.forEach(function(d){delete sent[d];});localStorage.setItem('airtable_sent',JSON.stringify(sent));
+      await atSleep(250);
+    }
+    setAtStatus('ok','Updated '+new Date().toLocaleTimeString());
+  }catch(e){
+    if(e.status===404||e.status===422)localStorage.removeItem('airtable_ready'); // re-check the table next time
+    setAtStatus('error',atErrorText(e));
+  }finally{atBusy=false;if(atAgain){atAgain=false;atMirror();}}
+}
+function afterSync(){atMirror();}
+async function saveAirtable(){
+  var raw=document.getElementById('at-base').value.trim(),token=document.getElementById('at-token').value.trim();
+  var m=raw.match(/app[A-Za-z0-9]{14}/);
+  if(!m){toast('Paste the base link (it contains app…)');return;}
+  if(!token){toast('Paste the access token');return;}
+  localStorage.setItem('airtable_base',m[0]);localStorage.setItem('airtable_token',token);
+  localStorage.removeItem('airtable_ready');localStorage.removeItem('airtable_sent'); // send everything fresh
+  document.getElementById('at-base').value=m[0];
+  await atMirror();
+  if(document.getElementById('at-dot').className.indexOf('error')<0)toast('✓ Airtable connected');
+}
+function disconnectAirtable(){
+  if(!confirm('Stop copying Bulk data to Airtable? The table in Airtable stays as it is.'))return;
+  ['airtable_base','airtable_token','airtable_ready','airtable_sent'].forEach(function(k){localStorage.removeItem(k);});
+  document.getElementById('at-base').value='';document.getElementById('at-token').value='';
+  setAtStatus('','Not connected');
+}
+
 var NOT_CONFIGURED='Not configured — tap ⚙️ to connect';
 function setSyncStatus(state,msg){
   var dot=document.getElementById('ss-dot'),text=document.getElementById('ss-text');
@@ -749,6 +887,7 @@ async function sync(){
       if(!put.ok)throw new Error(put.status);
     }
     setSyncStatus('ok','Synced '+new Date().toLocaleTimeString());
+    if(typeof afterSync==='function')afterSync(); // app-specific follow-up (the phone mirrors Bulk data to Airtable)
   }catch(e){setSyncStatus('error',syncErrorText(e));}
   finally{syncBusy=false;if(syncAgain){syncAgain=false;sync();}}
 }
@@ -765,6 +904,7 @@ function openConfig(){
   var cfg=getBinConfig();
   document.getElementById('cfg-bin').value=cfg.binId||'';
   document.getElementById('cfg-key').value=cfg.key||'';
+  var at=atConfig();document.getElementById('at-base').value=at.base;document.getElementById('at-token').value=at.token;
   document.getElementById('modal').classList.add('show');
 }
 function closeConfig(){document.getElementById('modal').classList.remove('show');}
@@ -791,6 +931,7 @@ document.getElementById('ios-tip-close').addEventListener('click',function(){doc
 if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js');});}
 
 /* ── Init ── */
+if(atConfig().token)setAtStatus('','Waiting for sync');
 renderAll();
 sync();
 // Also syncs whenever the app comes back to the foreground (see the sync block).
