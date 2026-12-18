@@ -1,4 +1,4 @@
-const CACHE = 'habits-mobile-v2';
+const CACHE = 'habits-mobile-v3';
 // Relative paths, so this works wherever the app is hosted (e.g. /habits-mobile/).
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
