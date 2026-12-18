@@ -234,12 +234,12 @@ body{height:100%;overflow:hidden;background:#f5f9f5;color:#1a2e1a;font-family:'D
     <div class="modal-handle"></div>
     <div class="modal-title">Connect to Mac</div>
     <div class="modal-sub">
-      Use the same Bin ID and Key from your Mac habits app. Both will share the same data.
+      Use the same Bin ID and Access Key as your Mac habits app. Both will share the same data.
     </div>
     <label class="modal-label">Bin ID</label>
     <input class="modal-input" id="cfg-bin" placeholder="e.g. 6671abc123...">
-    <label class="modal-label">Master Key</label>
-    <input class="modal-input" id="cfg-key" placeholder="$2a$10$...">
+    <label class="modal-label">Access Key</label>
+    <input class="modal-input" id="cfg-key" type="password" autocomplete="off" placeholder="$2a$10$...">
     <button class="modal-save" onclick="saveConfig()">Save & Connect</button>
   </div>
 </div>
@@ -262,94 +262,141 @@ var DEFAULT_HABITS=[
   {id:'h6',name:'Read 20 min',emoji:'📖'},
   {id:'h7',name:"Don't",emoji:'🚫'},
 ];
-var HABITS=loadHabits();
-function loadHabits(){try{var r=localStorage.getItem('habits_list');if(r){var h=JSON.parse(r);if(h&&h.length)return h;}}catch(e){}return DEFAULT_HABITS.slice();}
-function saveHabits(){localStorage.setItem('habits_list',JSON.stringify(HABITS));}
 var DAY_NAMES=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
 var MONTH_NAMES=['January','February','March','April','May','June','July','August','September','October','November','December'];
 
-var HS=loadHS();
-var syncTimer=null;
-
-function loadHS(){try{var r=localStorage.getItem('habits_data');if(r)return JSON.parse(r);}catch(e){}return{};}
-function saveHS(){localStorage.setItem('habits_data',JSON.stringify(HS));}
-function monthKey(y,m){return y+'-'+(m<10?'0':'')+m;}
+/* ── Data (format v2) ──
+   STATE = { habits:[{id,name,emoji}], habitsT:<ms>, cells:{ 'YYYY-MM-DD': { <habitId>:[0|1, <ms>] } } }
+   The habit list and every check-off carry the time they last changed. When two devices sync,
+   the newer value wins for each one, so neither device overwrites the other's edits.
+   This block is identical in habits-mac and habits-mobile: keep them in step. */
+var STATE_KEY='habits_state_v2';
+// One-time carry-over from v1: keep the habit list (not the check-offs), then drop the old keys and master key.
+var V1_HABITS=(function(){try{var h=JSON.parse(localStorage.getItem('habits_list'));if(Array.isArray(h)&&h.length&&h.every(function(x){return x&&x.id&&x.name;}))return h.map(function(x){return {id:String(x.id),name:String(x.name),emoji:String(x.emoji||'')};});}catch(e){}return null;})();
+['habits_list','habits_data','habits_bin_key'].forEach(function(k){localStorage.removeItem(k);});
+function pad2(n){return (n<10?'0':'')+n;}
+function dayKey(y,m,d){return y+'-'+pad2(m)+'-'+pad2(d);}
 function daysInMonth(y,m){return new Date(y,m,0).getDate();}
-
-function getTodayKey(){var t=new Date();return{y:t.getFullYear(),m:t.getMonth()+1,di:t.getDate()-1};}
-
-function getMonthGrid(y,m){
-  var k=monthKey(y,m),days=daysInMonth(y,m);
-  if(!HS[k]){HS[k]={};HABITS.forEach(function(h){HS[k][h.id]=new Array(days).fill(false);});}
-  else{HABITS.forEach(function(h){if(!HS[k][h.id]||HS[k][h.id].length!==days)HS[k][h.id]=new Array(days).fill(false);});}
-  return HS[k];
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function defaultState(){return {habits:DEFAULT_HABITS.map(function(h){return {id:h.id,name:h.name,emoji:h.emoji};}),habitsT:0,cells:{}};}
+function isValidState(s){return !!s&&Array.isArray(s.habits)&&typeof s.habitsT==='number'&&!!s.cells&&typeof s.cells==='object';}
+function loadState(){
+  try{var s=JSON.parse(localStorage.getItem(STATE_KEY));if(isValidState(s))return s;}catch(e){}
+  if(V1_HABITS){var c={habits:V1_HABITS,habitsT:Date.now(),cells:{}};localStorage.setItem(STATE_KEY,JSON.stringify(c));return c;}
+  return defaultState();
 }
+function saveState(){localStorage.setItem(STATE_KEY,JSON.stringify(STATE));}
+var STATE=loadState();
+var HABITS=STATE.habits;
 
-function toggle(hid){
-  var t=getTodayKey(),g=getMonthGrid(t.y,t.m);
-  g[hid][t.di]=!g[hid][t.di];
-  saveHS();scheduleSyncPush();renderAll();
-  // Haptic if available
-  if(navigator.vibrate)navigator.vibrate(30);
+function isDone(y,m,d,hid){var day=STATE.cells[dayKey(y,m,d)];return !!(day&&day[hid]&&day[hid][0]);}
+function setDone(y,m,d,hid,val){
+  var k=dayKey(y,m,d);
+  if(!STATE.cells[k])STATE.cells[k]={};
+  STATE.cells[k][hid]=[val?1:0,Date.now()];
+  saveState();scheduleSync();
 }
-
+// Call after adding, removing or reordering entries in HABITS.
+function habitsChanged(){STATE.habits=HABITS;STATE.habitsT=Date.now();pruneCells(STATE);saveState();scheduleSync();}
+// Drop check-offs for habits that are no longer in the list.
+function pruneCells(s){
+  var ids={};s.habits.forEach(function(h){ids[h.id]=1;});
+  Object.keys(s.cells).forEach(function(k){
+    var day=s.cells[k];
+    Object.keys(day).forEach(function(hid){if(!ids[hid])delete day[hid];});
+    if(!Object.keys(day).length)delete s.cells[k];
+  });
+}
+// Newer habit list wins (ties go to a); for each cell, the newer change wins.
+function mergeStates(a,b){
+  var src=b.habitsT>a.habitsT?b:a;
+  var out={habits:JSON.parse(JSON.stringify(src.habits)),habitsT:src.habitsT,cells:{}};
+  [a,b].forEach(function(s){
+    Object.keys(s.cells).forEach(function(k){
+      var day=s.cells[k];if(!day||typeof day!=='object')return;
+      Object.keys(day).forEach(function(hid){
+        var c=day[hid];if(!Array.isArray(c))return;
+        var cur=out.cells[k]&&out.cells[k][hid];
+        if(!cur||(+c[1]||0)>cur[1]){if(!out.cells[k])out.cells[k]={};out.cells[k][hid]=[c[0]?1:0,+c[1]||0];}
+      });
+    });
+  });
+  pruneCells(out);
+  return out;
+}
+function stableStringify(v){
+  if(Array.isArray(v))return '['+v.map(stableStringify).join(',')+']';
+  if(v&&typeof v==='object')return '{'+Object.keys(v).sort().map(function(k){return JSON.stringify(k)+':'+stableStringify(v[k]);}).join(',')+'}';
+  return JSON.stringify(v);
+}
 function getStreak(){
   var streak=0,d=new Date();
   for(var i=0;i<365;i++){
-    var y=d.getFullYear(),m=d.getMonth()+1,di=d.getDate()-1;
-    var g=getMonthGrid(y,m);
-    if(HABITS.some(function(h){return g[h.id][di];}))streak++;
+    var y=d.getFullYear(),m=d.getMonth()+1,dd=d.getDate();
+    if(HABITS.some(function(h){return isDone(y,m,dd,h.id);}))streak++;
     else if(i>0)break;
-    d.setDate(d.getDate()-1);
+    d.setDate(dd-1);
   }
   return streak;
 }
 
+function getToday(){var t=new Date();return{y:t.getFullYear(),m:t.getMonth()+1,d:t.getDate()};}
+
+function toggle(hid){
+  var t=getToday();
+  setDone(t.y,t.m,t.d,hid,!isDone(t.y,t.m,t.d,hid));
+  renderAll();
+  if(navigator.vibrate)navigator.vibrate(30);
+}
+
+function progressCopy(done,total){
+  if(!total)return['No habits yet','Add habits in the Mac app, then sync'];
+  if(done===total)return['All done! 🎉','Perfect day — come back tomorrow'];
+  if(done===0)return['Start your day','Tap each habit as you complete it'];
+  if(total-done===1)return['One more!','Just one left — you\'ve got this'];
+  var f=done/total;
+  if(f>=0.75)return['Almost done!','Almost there — finish strong'];
+  if(f>=0.5)return['Halfway there!','More than half done today'];
+  return['Keep going!','Good progress — keep the momentum'];
+}
+
 function renderAll(){
-  var today=new Date();
-  var t=getTodayKey(),g=getMonthGrid(t.y,t.m);
+  var today=new Date(),t=getToday();
 
   // Date header
   document.getElementById('date-today').textContent=DAY_NAMES[today.getDay()];
-  document.getElementById('date-sub').textContent=MONTH_NAMES[t.m-1]+' '+today.getDate()+', '+t.y;
+  document.getElementById('date-sub').textContent=MONTH_NAMES[t.m-1]+' '+t.d+', '+t.y;
 
   // Progress
-  var done=HABITS.filter(function(h){return g[h.id][t.di];}).length;
-  var total=HABITS.length,pct=Math.round((done/total)*100);
+  var done=HABITS.filter(function(h){return isDone(t.y,t.m,t.d,h.id);}).length;
+  var total=HABITS.length,pct=total?Math.round((done/total)*100):0;
   var circumference=188.5;
-  var offset=circumference-(pct/100)*circumference;
-  document.getElementById('ring-fill').style.strokeDashoffset=offset;
+  document.getElementById('ring-fill').style.strokeDashoffset=circumference-(pct/100)*circumference;
   document.getElementById('ring-pct').textContent=pct+'%';
   document.getElementById('ring-done').textContent=done+'/'+total;
   document.getElementById('streak-val').textContent=getStreak();
 
-  // Title
-  var titles=['Start your day','Keep going!','Halfway there!','Almost done!','You\'re crushing it!','One more!','All done! 🎉'];
-  var subs=['Tap each habit as you complete it','Good progress — keep the momentum','More than half done today','Almost there — finish strong','Just one left — you\'ve got this','Tap the last one!','Perfect day — come back tomorrow'];
-  var idx=Math.min(done,6);
-  document.getElementById('pt-title').textContent=titles[idx];
-  document.getElementById('pt-sub').textContent=subs[idx];
+  var copy=progressCopy(done,total);
+  document.getElementById('pt-title').textContent=copy[0];
+  document.getElementById('pt-sub').textContent=copy[1];
 
-  // Complete banner
-  document.getElementById('complete-banner').classList.toggle('show',done===total);
+  document.getElementById('complete-banner').classList.toggle('show',total>0&&done===total);
 
   // Habit list
   var list=document.getElementById('habit-list');list.innerHTML='';
   HABITS.forEach(function(h){
-    var checked=g[h.id][t.di];
+    var checked=isDone(t.y,t.m,t.d,h.id);
     var item=document.createElement('div');item.className='habit-item'+(checked?' checked':'');
     item.innerHTML=
       '<div class="hi-check"><div class="hi-check-inner"></div></div>'+
-      '<div class="hi-content"><div class="hi-name">'+h.name+'</div></div>'+
-      '<div class="hi-emoji">'+h.emoji+'</div>';
+      '<div class="hi-content"><div class="hi-name">'+esc(h.name)+'</div></div>'+
+      '<div class="hi-emoji">'+esc(h.emoji)+'</div>';
     item.addEventListener('click',function(){toggle(h.id);});
     list.appendChild(item);
   });
 }
 
-/* ── JSONBin Sync ── */
-function getBinConfig(){return{binId:localStorage.getItem('habits_bin_id'),key:localStorage.getItem('habits_bin_key')};}
-
+var NOT_CONFIGURED='Not configured — tap ⚙️ to connect';
 function setSyncStatus(state,msg){
   var dot=document.getElementById('ss-dot'),text=document.getElementById('ss-text');
   var btn=document.getElementById('sync-full-btn'),btnText=document.getElementById('sync-btn-text');
@@ -359,60 +406,49 @@ function setSyncStatus(state,msg){
   else{btn.classList.remove('syncing');btnText.textContent='Sync with Mac';}
 }
 
-function scheduleSyncPush(){
-  clearTimeout(syncTimer);
-  syncTimer=setTimeout(pushToCloud,2000);
+/* ── JSONBin sync ──
+   Fetch the bin, merge it with local data, keep the result locally, and write it back only if
+   the bin is missing something. Uses a JSONBin Access Key (X-Access-Key), not the Master Key.
+   This block is identical in habits-mac and habits-mobile: keep them in step. */
+function getBinConfig(){return {binId:localStorage.getItem('habits_bin_id'),key:localStorage.getItem('habits_access_key')};}
+var syncTimer=null,syncBusy=false,syncAgain=false;
+function scheduleSync(){clearTimeout(syncTimer);syncTimer=setTimeout(sync,1500);}
+function syncErrorText(e){
+  var s=Number(e&&e.message);
+  if(s===401||s===403)return 'Key rejected: check the Access Key';
+  if(s===404)return 'Bin not found: check the Bin ID';
+  return 'Sync failed: offline?';
 }
-
-async function pushToCloud(){
-  var cfg=getBinConfig();if(!cfg.binId||!cfg.key){setSyncStatus('error','Not configured — tap ⚙️');return;}
-  setSyncStatus('syncing','Saving to cloud...');
+async function sync(){
+  var cfg=getBinConfig();
+  if(!cfg.binId||!cfg.key){setSyncStatus('error',NOT_CONFIGURED);return;}
+  if(syncBusy){syncAgain=true;return;}
+  syncBusy=true;setSyncStatus('syncing','Syncing...');
+  var url='https://api.jsonbin.io/v3/b/'+encodeURIComponent(cfg.binId);
   try{
-    var res=await fetch('https://api.jsonbin.io/v3/b/'+cfg.binId,{
-      method:'PUT',
-      headers:{'Content-Type':'application/json','X-Master-Key':cfg.key,'X-Bin-Versioning':'false'},
-      body:JSON.stringify({habits:HS,updated:new Date().toISOString()})
-    });
+    var res=await fetch(url+'/latest',{headers:{'X-Access-Key':cfg.key},cache:'no-store'});
     if(!res.ok)throw new Error(res.status);
-    setSyncStatus('ok','Saved '+new Date().toLocaleTimeString());
-  }catch(e){setSyncStatus('error','Sync failed');}
-}
-
-async function pullFromCloud(){
-  var cfg=getBinConfig();if(!cfg.binId||!cfg.key){setSyncStatus('error','Not configured — tap ⚙️');return;}
-  setSyncStatus('syncing','Syncing with Mac...');
-  try{
-    var res=await fetch('https://api.jsonbin.io/v3/b/'+cfg.binId+'/latest',{headers:{'X-Master-Key':cfg.key}});
-    if(!res.ok)throw new Error(res.status);
-    var data=await res.json();
-    if(data.record&&data.record.habits){
-      // Merge: cloud wins for other days, local wins for today
-      var t=getTodayKey(),mk=monthKey(t.y,t.m);
-      if(data.record.habitList&&data.record.habitList.length){HABITS=data.record.habitList;saveHabits();}
-      var cloudData=data.record.habits;
-      // Copy all cloud data
-      Object.keys(cloudData).forEach(function(k){if(k!==mk)HS[k]=cloudData[k];});
-      // For current month, merge day by day — local today takes priority
-      if(cloudData[mk]){
-        HABITS.forEach(function(h){
-          if(!HS[mk])HS[mk]={};
-          if(!HS[mk][h.id])HS[mk][h.id]=cloudData[mk][h.id]||new Array(daysInMonth(t.y,t.m)).fill(false);
-          // Overwrite all days except today with cloud data
-          var cloudArr=cloudData[mk][h.id]||[];
-          for(var i=0;i<cloudArr.length;i++){if(i!==t.di)HS[mk][h.id][i]=cloudArr[i];}
-        });
-      }
-      saveHS();renderAll();
+    var rec=(await res.json()).record;
+    // Anything that isn't v2 data (an empty bin, old v1 data) counts as empty.
+    var remote=(rec&&rec.v===2&&isValidState(rec))?{habits:rec.habits,habitsT:rec.habitsT,cells:rec.cells}:{habits:[],habitsT:-1,cells:{}};
+    var merged=mergeStates(STATE,remote),mergedStr=stableStringify(merged);
+    if(mergedStr!==stableStringify(STATE)){STATE=merged;HABITS=STATE.habits;saveState();renderAll();}
+    if(mergedStr!==stableStringify(remote)){
+      var put=await fetch(url,{method:'PUT',
+        headers:{'Content-Type':'application/json','X-Access-Key':cfg.key,'X-Bin-Versioning':'false'},
+        body:JSON.stringify({v:2,habits:merged.habits,habitsT:merged.habitsT,cells:merged.cells,updated:new Date().toISOString()})});
+      if(!put.ok)throw new Error(put.status);
     }
     setSyncStatus('ok','Synced '+new Date().toLocaleTimeString());
-  }catch(e){setSyncStatus('error','Sync failed');}
+  }catch(e){setSyncStatus('error',syncErrorText(e));}
+  finally{syncBusy=false;if(syncAgain){syncAgain=false;sync();}}
 }
+document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')sync();});
 
 function syncNow(){
-  document.getElementById('sync-icon-btn').classList.add('spinning');
-  pullFromCloud().then(function(){
-    setTimeout(function(){document.getElementById('sync-icon-btn').classList.remove('spinning');},800);
-  });
+  var icon=document.getElementById('sync-icon-btn');
+  icon.classList.add('spinning');
+  sync().then(function(){setTimeout(function(){icon.classList.remove('spinning');},800);});
 }
 
 /* ── Config ── */
@@ -429,9 +465,9 @@ async function saveConfig(){
   var key=document.getElementById('cfg-key').value.trim();
   if(!binId||!key){toast('Fill in both fields');return;}
   localStorage.setItem('habits_bin_id',binId);
-  localStorage.setItem('habits_bin_key',key);
+  localStorage.setItem('habits_access_key',key);
   closeConfig();toast('Connected! Syncing...');
-  await pullFromCloud();
+  await sync();
 }
 
 var toastT;
@@ -443,17 +479,13 @@ var isStandalone=window.matchMedia('(display-mode: standalone)').matches||(windo
 var dismissed=localStorage.getItem('habits_install_dismissed');
 if(isIOS&&!isStandalone&&!dismissed){setTimeout(function(){document.getElementById('ios-tip').classList.add('show');},3000);}
 document.getElementById('ios-tip-close').addEventListener('click',function(){document.getElementById('ios-tip').classList.remove('show');localStorage.setItem('habits_install_dismissed','1');});
-var deferredPrompt=null;
-window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();deferredPrompt=e;});
 if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js');});}
 
 /* ── Init ── */
-var cfg=getBinConfig();
-if(cfg.binId&&cfg.key){pullFromCloud();}
-else{setSyncStatus('error','Not configured — tap ⚙️ to connect');}
 renderAll();
-// Auto-sync every 5 minutes
-setInterval(function(){var c=getBinConfig();if(c.binId&&c.key)pullFromCloud();},300000);
+sync();
+// Also syncs whenever the app comes back to the foreground (see the sync block).
+setInterval(sync,300000);
 </script>
 </body>
 </html>
