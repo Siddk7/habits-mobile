@@ -543,8 +543,8 @@ var GOAL_COLOR='#3ddc84';
 // Goal lines start at your first entry on or after BULK_START and change by `rate` per week.
 var BULK_GOALS={
   w:{rate:0.35},   // lb per week: middle of the 0.2–0.5 plan
-  m:{rate:0.72},   // lb of muscle per week (lb entries only)
-  bf:{rate:-0.02}  // % per week: middle of −0.08 to +0.04
+  m:{rate:0.26},   // lb of muscle per week (lb entries only); ~75% of weight gain as lean
+  bf:{rate:0.02}   // % per week: consistent with +0.35 lb/wk at ~75% lean
 };
 
 function bulkParseDay(k){var p=k.split('-');return Date.UTC(+p[0],+p[1]-1,+p[2]);}
@@ -741,8 +741,16 @@ var AT_FIELDS=[
   {name:'Goal weight (lb)',type:'number',options:{precision:2},description:'Where the plan says weight should be that day'},
   {name:'Goal muscle (lb)',type:'number',options:{precision:2},description:'Where the plan says muscle should be that day'},
   {name:'Goal body fat (%)',type:'number',options:{precision:2},description:'Where the plan says body fat should be that day'},
-  {name:'Plan day',type:'number',options:{precision:0},description:'1 = first day of the plan'}
+  {name:'Plan day',type:'number',options:{precision:0},description:'1 = first day of the plan'},
+  {name:'Calories (kcal)',type:'number',options:{precision:0},description:'Daily total from Apple Health (iPhone Shortcut). The app never writes this.'},
+  {name:'Protein (g)',type:'number',options:{precision:1},description:'Daily total from Apple Health (iPhone Shortcut). The app never writes this.'},
+  {name:'Carbs (g)',type:'number',options:{precision:1},description:'Daily total from Apple Health (iPhone Shortcut). The app never writes this.'},
+  {name:'Fat (g)',type:'number',options:{precision:1},description:'Daily total from Apple Health (iPhone Shortcut). The app never writes this.'}
 ];
+// Columns filled by the nutrition Shortcut, not by this app: never overwritten,
+// and a day that has them is kept (only the app's own columns are cleared) when deleted here.
+var AT_NUTRITION=['Calories (kcal)','Protein (g)','Carbs (g)','Fat (g)'];
+var AT_OWN=['Weight (lb)','Muscle','Muscle unit','Body fat (%)','Goal weight (lb)','Goal muscle (lb)','Goal body fat (%)','Plan day'];
 function atConfig(){return {base:localStorage.getItem('airtable_base')||'',token:localStorage.getItem('airtable_token')||''};}
 function atSleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
 function atFetch(path,opts){
@@ -812,8 +820,14 @@ async function atMirror(){
     }
     for(var j=0;j<del.length;j+=10){
       var days=del.slice(j,j+10),formula='OR('+days.map(function(d){return "{Date}='"+d+"'";}).join(',')+')';
-      var found=await atFetch(atTablePath()+'?fields%5B%5D=Date&filterByFormula='+encodeURIComponent(formula));
-      var ids=(found.records||[]).map(function(r){return r.id;});
+      var q=['Date'].concat(AT_NUTRITION).map(function(n){return 'fields%5B%5D='+encodeURIComponent(n);}).join('&');
+      var found=await atFetch(atTablePath()+'?'+q+'&filterByFormula='+encodeURIComponent(formula));
+      var keep=[],ids=[];
+      (found.records||[]).forEach(function(r){var f=r.fields||{};(AT_NUTRITION.some(function(n){return f[n]!=null;})?keep:ids).push(r.id);});
+      if(keep.length){
+        var blank={};AT_OWN.forEach(function(n){blank[n]=null;});
+        await atFetch(atTablePath(),{method:'PATCH',body:JSON.stringify({records:keep.map(function(id){return {id:id,fields:blank};})})});
+      }
       if(ids.length)await atFetch(atTablePath()+'?'+ids.map(function(id){return 'records%5B%5D='+encodeURIComponent(id);}).join('&'),{method:'DELETE'});
       days.forEach(function(d){delete sent[d];});localStorage.setItem('airtable_sent',JSON.stringify(sent));
       await atSleep(250);
